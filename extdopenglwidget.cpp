@@ -613,32 +613,10 @@ void ExtdOpenGLwidget::loadVolume(QString _loc)
     if(m_cudaParams.initializedOnce)
     {
         std::cout << "Reinitializing CUDA params." << std::endl;
-
-//        makeCurrent();
-
-//        if (m_pbo)
-//        {
-//            // unregister this buffer object from CUDA C
-//            checkCudaErrors(cudaGraphicsUnregisterResource(m_cuda_pbo_resource));
-
-//            // delete old buffer
-//            glDeleteBuffers(1, &m_pbo);
-//            glDeleteTextures(m_paintParams.nTimeFrames, m_texArray);
-//            m_pbo = 0;
-//        }
-//        initPixelBuffer();
-
-//        doneCurrent();
-
-        std::cout << "Calling reinitCuda()..." << std::endl;
-        reinitCuda(&h_volume[0], m_volumeParams.volumeSize);
-        std::cout << "reinitCuda() success." << std::endl;
+        freeCudaBuffers();
     }
-    else
-    {
-        initCuda(&h_volume[0], m_volumeParams.volumeSize);
-        m_cudaParams.initializedOnce = true;
-    }
+    initCuda(&h_volume[0], m_volumeParams.volumeSize);
+    m_cudaParams.initializedOnce = true;
 
     m_volumeParams.volumeLoaded = true;
     std::cout << "m_volumeParams.volumeLoaded = true" << std::endl;
