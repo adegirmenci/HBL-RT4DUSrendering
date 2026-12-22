@@ -19,7 +19,7 @@ RT3DUSrenderingGUI::RT3DUSrenderingGUI(QWidget *parent) :
     connect(m_glwidget, SIGNAL(visibleChanged(bool)),
             this, SLOT(close()));
 
-    ui->SEASlogo->setPixmap(QPixmap("C:\\Users\\Alperen\\Documents\\QT Projects\\RT3DUSrenderingGUI\\SEASLogo.png"));
+    ui->SEASlogo->setPixmap(QPixmap("SEASLogo.png"));
 
     connect(ui->volumeServerWidget, SIGNAL(statusChanged(int)),
             this, SLOT(serverStatusChanged(int)));
@@ -95,6 +95,7 @@ void RT3DUSrenderingGUI::receiveUpdate(int element, double value)
 
     case REND_SLIDER_LINFILT:
         ui->linFiltCheckBox->setChecked(static_cast<bool>(value));
+        break;
 
     default:
         break;

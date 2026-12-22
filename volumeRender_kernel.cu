@@ -17,28 +17,61 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <iostream>
-//#include <cuda.h>
-//#include <cuda_runtime.h>
-//#include <device_launch_parameters.h>
+#include <math.h>
+#include <cuda_runtime.h>
 
+#if defined(__has_include)
+#if __has_include(<helper_cuda.h>) && __has_include(<helper_math.h>)
 #include <helper_cuda.h>
 #include <helper_math.h>
+#define RT3DUS_HAS_CUDA_HELPERS 1
+#endif
+#endif
+
+#ifndef RT3DUS_HAS_CUDA_HELPERS
+#define checkCudaErrors(val) do { \
+    cudaError_t err_ = (val); \
+    if (err_ != cudaSuccess) { \
+        fprintf(stderr, "CUDA error %d (%s) at %s:%d\n", \
+                (int)err_, cudaGetErrorString(err_), __FILE__, __LINE__); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+inline __device__ __host__ float3 make_float3(float s) { return make_float3(s, s, s); }
+inline __device__ __host__ float3 make_float3(float4 a) { return make_float3(a.x, a.y, a.z); }
+inline __device__ __host__ float4 make_float4(float s) { return make_float4(s, s, s, s); }
+inline __device__ __host__ float3 operator+(float3 a, float3 b) { return make_float3(a.x + b.x, a.y + b.y, a.z + b.z); }
+inline __device__ __host__ float3 operator-(float3 a, float3 b) { return make_float3(a.x - b.x, a.y - b.y, a.z - b.z); }
+inline __device__ __host__ float3 operator*(float3 a, float3 b) { return make_float3(a.x * b.x, a.y * b.y, a.z * b.z); }
+inline __device__ __host__ float3 operator*(float3 a, float b) { return make_float3(a.x * b, a.y * b, a.z * b); }
+inline __device__ __host__ float3 operator/(float3 a, float3 b) { return make_float3(a.x / b.x, a.y / b.y, a.z / b.z); }
+inline __device__ __host__ void operator+=(float3 &a, float3 b) { a.x += b.x; a.y += b.y; a.z += b.z; }
+inline __device__ __host__ float4 operator+(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+inline __device__ __host__ float4 operator*(float4 a, float b) { return make_float4(a.x * b, a.y * b, a.z * b, a.w * b); }
+inline __device__ __host__ void operator*=(float4 &a, float b) { a.x *= b; a.y *= b; a.z *= b; a.w *= b; }
+inline __device__ __host__ float dot(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline __device__ __host__ float dot(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+inline __device__ __host__ float3 normalize(float3 v) { float inv = rsqrtf(dot(v, v)); return v * inv; }
+inline __device__ __host__ float3 fminf(float3 a, float3 b) { return make_float3(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z)); }
+inline __device__ __host__ float3 fmaxf(float3 a, float3 b) { return make_float3(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z)); }
+#endif
 
 const unsigned int nTimeFrames = 1;
 
 typedef unsigned int  uint;
 typedef unsigned char uchar;
 
-cudaArray *d_volumeArray[nTimeFrames];
-cudaArray *d_transferFuncArray;
+cudaArray *d_volumeArray[nTimeFrames] = {0};
+cudaArray *d_transferFuncArray = 0;
+
+cudaTextureObject_t d_volumeTex[nTimeFrames] = {0};
+cudaTextureObject_t d_transferTex = 0;
+cudaTextureFilterMode g_volumeFilterMode = cudaFilterModeLinear;
 
 typedef unsigned char VolumeType;
-//typedef unsigned short VolumeType;
 
 cudaChannelFormatDesc channelDesc;
-
-texture<VolumeType, 3, cudaReadModeNormalizedFloat> tex;         // 3D texture
-texture<float4, 1, cudaReadModeElementType>         transferTex; // 1D transfer function texture
 
 typedef struct
 {
@@ -113,7 +146,8 @@ __device__ uint rgbaFloatToInt(float4 rgba)
 __global__ void
 d_render(uint *d_output, uint imageW, uint imageH,
          float density, float brightness,
-         float transferOffset, float transferScale, float lowerThresh)
+         float transferOffset, float transferScale, float lowerThresh,
+         cudaTextureObject_t volumeTex, cudaTextureObject_t transferTexObj)
 {
     const int maxSteps = 500;
     const float tstep = 0.01f;
@@ -143,209 +177,196 @@ d_render(uint *d_output, uint imageW, uint imageH,
 
     if (tnear < 0.0f) tnear = 0.0f;     // clamp to near plane
 
-    // march along ray from back to front, accumulating color
+    // march along ray from front to back, accumulating color with early ray termination
     float4 sum = make_float4(0.0f);
-    float t = tfar;
+    float t = tnear;
     float3 pos = eyeRay.o + eyeRay.d*t;
     float3 step = eyeRay.d*tstep;
+    float invSpan = 1.0f / fmaxf(tfar - tnear, 1e-5f);
 
     for (int i=0; i<maxSteps; i++)
     {
-        // read from 3D texture
-        // remap position to [0, 1] coordinates
-        float sample = tex3D(tex, pos.x*0.5f+0.5f, pos.y*0.5f+0.5f, pos.z*0.5f+0.5f);
-        //sample *= 64.0f;    // scale for 10-bit data
+        // read from 3D texture in [0, 1] normalized coordinates
+        float sample = tex3D<float>(volumeTex, pos.x*0.5f+0.5f, pos.y*0.5f+0.5f, pos.z*0.5f+0.5f);
 
-        // threshold the sample
-        if(sample <= lowerThresh)
-            sample = 0.0f;
-//        else if(sample >= upperThresh)
-//            sample = 255.0f;
+        if (sample > lowerThresh)
+        {
+            float tfCoord = __saturatef((sample - transferOffset) * transferScale);
+            float4 col = tex1D<float4>(transferTexObj, tfCoord);
+            col.w *= density;
 
-        // lookup in transfer function texture
-        float4 col = tex1D(transferTex, (sample-transferOffset)*transferScale);
-        col.w *= density;
-        
-		float depth = norm3df(pos.x, pos.y, pos.z)/(tfar - tnear);
-		col.x += 0.2f*depth;
-		//col.y += 0.1f*depth;
-		col.z += 0.2f*(0.5f-depth);
-        // depth cueing
-        // R, G, B
-        // float depth = ((float)(maxSteps-i))/maxSteps -0.5f;
-        // float invDepth = 0.75f - depth;
-        // col.x += 0.5f*invDepth;
-        // col.y += 0.5f*invDepth;
-        // col.z += 1.0f*depth;
-        
-        // "under" operator for back-to-front blending
-        sum = lerp(sum, col, col.w);
-        
-        // pre-multiply alpha
-        col.x *= col.w;
-        col.y *= col.w;
-        col.z *= col.w;
-        
-        // "over" operator for front-to-back blending
-        sum = sum + col*(1.0f - sum.w);
-        
-        // exit early if opaque
-        if (sum.w > opacityThreshold)
-            break;
+            // camera-aligned depth cueing: warm near (depth=0) -> cool blue far (depth=1)
+            float depth = __saturatef((t - tnear) * invSpan);
+            col.x += 0.2f * (1.0f - depth);
+            col.z += 0.2f * (depth - 0.5f);
 
-        t -= tstep;
+            // pre-multiply alpha and apply front-to-back "over" compositing
+            col.x *= col.w;
+            col.y *= col.w;
+            col.z *= col.w;
+            sum = sum + col * (1.0f - sum.w);
 
-        if (t < tnear) break;
+            if (sum.w > opacityThreshold)
+                break;
+        }
 
-        pos -= step;
+        t += tstep;
+
+        if (t > tfar) break;
+
+        pos += step;
     }
 
     sum *= brightness;
 
     // write output color
     d_output[y*imageW + x] = rgbaFloatToInt(sum);
+}
 
-    __syncthreads();
+static void createVolumeTextureObjects()
+{
+    for (unsigned int i = 0; i < nTimeFrames; ++i)
+    {
+        if (d_volumeTex[i])
+        {
+            checkCudaErrors(cudaDestroyTextureObject(d_volumeTex[i]));
+            d_volumeTex[i] = 0;
+        }
+        if (!d_volumeArray[i])
+            continue;
+
+        cudaResourceDesc resDesc = {};
+        resDesc.resType = cudaResourceTypeArray;
+        resDesc.res.array.array = d_volumeArray[i];
+
+        cudaTextureDesc texDesc = {};
+        texDesc.normalizedCoords = 1;
+        texDesc.filterMode = g_volumeFilterMode;
+        texDesc.addressMode[0] = cudaAddressModeClamp;
+        texDesc.addressMode[1] = cudaAddressModeClamp;
+        texDesc.addressMode[2] = cudaAddressModeClamp;
+        texDesc.readMode = cudaReadModeNormalizedFloat;
+
+        checkCudaErrors(cudaCreateTextureObject(&d_volumeTex[i], &resDesc, &texDesc, NULL));
+    }
 }
 
 extern "C"
 void setTextureFilterMode(bool bLinearFilter)
 {
-    tex.filterMode = bLinearFilter ? cudaFilterModeLinear : cudaFilterModePoint;
+    g_volumeFilterMode = bLinearFilter ? cudaFilterModeLinear : cudaFilterModePoint;
+    createVolumeTextureObjects();
 }
 
 extern "C"
 void initCuda(void **h_volume, cudaExtent volumeSize)
 {
-
-	for (unsigned int i = 0; i < nTimeFrames; ++i)
-	{
-		printf("Loading %d...", i);
-		// create 3D array
-		channelDesc = cudaCreateChannelDesc<VolumeType>();
-		checkCudaErrors(cudaMalloc3DArray(&d_volumeArray[i], &channelDesc, volumeSize));
-		printf("Malloc success...", i);
-	}
-	for (unsigned int i = 0; i < nTimeFrames; ++i)
-	{
-        // copy data to 3D array
+    channelDesc = cudaCreateChannelDesc<VolumeType>();
+    for (unsigned int i = 0; i < nTimeFrames; ++i)
+    {
+        printf("Loading %u...", i);
+        checkCudaErrors(cudaMalloc3DArray(&d_volumeArray[i], &channelDesc, volumeSize));
+        printf("Malloc success...");
+    }
+    for (unsigned int i = 0; i < nTimeFrames; ++i)
+    {
         cudaMemcpy3DParms copyParams = {0};
         copyParams.srcPtr   = make_cudaPitchedPtr(h_volume[i], volumeSize.width*sizeof(VolumeType), volumeSize.width, volumeSize.height);
         copyParams.dstArray = d_volumeArray[i];
         copyParams.extent   = volumeSize;
         copyParams.kind     = cudaMemcpyHostToDevice;
-		printf("Copying data...", i);
+        printf("Copying data...");
         checkCudaErrors(cudaMemcpy3D(&copyParams));
-		printf("Loaded %d.\n", i);
+        printf("Loaded %u.\n", i);
     }
-    // set texture parameters
-    tex.normalized = true;                      // access with normalized texture coordinates
-    tex.filterMode = cudaFilterModeLinear;      // linear interpolation
-    tex.addressMode[0] = cudaAddressModeClamp;  // clamp texture coordinates
-    tex.addressMode[1] = cudaAddressModeClamp;
+    createVolumeTextureObjects();
 
-    // bind array to 3D texture - we'll need to do a texture bind cyclically
-    checkCudaErrors(cudaBindTextureToArray(tex, d_volumeArray[0], channelDesc));
-
-//    //grayscale
     float4 transferFunc[] = {
-        {0.0,       0.0,       0.0,       0.0000, },
-        {0.2500,    0.2500,    0.2500,    1.0000, },
-        {0.5000,    0.5000,    0.5000,    1.0000, },
-        {0.7500 ,   0.7500,    0.7500,    1.0000, },
-        {1.0000 ,   1.0000,    1.0000 ,   1.0000, },
+        {0.0f,    0.0f,    0.0f,    0.0f},
+        {0.2500f, 0.2500f, 0.2500f, 1.0f},
+        {0.5000f, 0.5000f, 0.5000f, 1.0f},
+        {0.7500f, 0.7500f, 0.7500f, 1.0f},
+        {1.0000f, 1.0000f, 1.0000f, 1.0f},
     };
-    
-//    //grayscale
-//    float4 transferFunc[] = {
-//        {0.0,       0.0,       0.0,       0.0000, },
-//        {0.2500 ,   0.2500,    0.2500 ,   0.5000, },
-//        {0.5000 ,   0.5000,    0.5000,    0.5000, },
-//        {0.7500,    0.7500,    0.7500,    0.5000, },
-//        {1.0000,    1.0000,    1.0000,    0.5000, },
-//    };
-
-    // create transfer function texture
-    //float4 transferFunc[] =
-    //{
-    //    {  0.0, 0.0, 0.0, 0.0, },
-    //    {  1.0, 0.0, 0.0, 1.0, },
-    //    {  1.0, 0.5, 0.0, 1.0, },
-    //    {  1.0, 1.0, 0.0, 1.0, },
-    //    {  0.0, 1.0, 0.0, 1.0, },
-    //    {  0.0, 1.0, 1.0, 1.0, },
-    //    {  0.0, 0.0, 1.0, 1.0, },
-    //    {  1.0, 0.0, 1.0, 1.0, },
-    //    {  0.0, 0.0, 0.0, 0.0, },
-    //};
 
     cudaChannelFormatDesc channelDesc2 = cudaCreateChannelDesc<float4>();
-    cudaArray *d_transferFuncArray;
     checkCudaErrors(cudaMallocArray(&d_transferFuncArray, &channelDesc2, sizeof(transferFunc)/sizeof(float4), 1));
-    checkCudaErrors(cudaMemcpyToArray(d_transferFuncArray, 0, 0, transferFunc, sizeof(transferFunc), cudaMemcpyHostToDevice));
+    checkCudaErrors(cudaMemcpy2DToArray(d_transferFuncArray, 0, 0, transferFunc, sizeof(transferFunc),
+                                        sizeof(transferFunc), 1, cudaMemcpyHostToDevice));
 
-    transferTex.filterMode = cudaFilterModeLinear;
-    transferTex.normalized = true;    // access with normalized texture coordinates
-    transferTex.addressMode[0] = cudaAddressModeClamp;   // wrap texture coordinates
+    cudaResourceDesc tfResDesc = {};
+    tfResDesc.resType = cudaResourceTypeArray;
+    tfResDesc.res.array.array = d_transferFuncArray;
 
-    // Bind the array to the texture
-    checkCudaErrors(cudaBindTextureToArray(transferTex, d_transferFuncArray, channelDesc2));
+    cudaTextureDesc tfTexDesc = {};
+    tfTexDesc.normalizedCoords = 1;
+    tfTexDesc.filterMode = cudaFilterModeLinear;
+    tfTexDesc.addressMode[0] = cudaAddressModeClamp;
+    tfTexDesc.readMode = cudaReadModeElementType;
+
+    checkCudaErrors(cudaCreateTextureObject(&d_transferTex, &tfResDesc, &tfTexDesc, NULL));
 }
 
 extern "C"
 void reinitCuda(void **h_volume, cudaExtent volumeSize)
 {
-    // free old mem
-    for (int i = 0; i < nTimeFrames; ++i)
-    {
-        std::cout << "Trying to free array..." << std::endl;
-        checkCudaErrors(cudaFreeArray(d_volumeArray[i]));
-        std::cout << "Success." << std::endl;
-    }
-    // allocate new mem
     for (unsigned int i = 0; i < nTimeFrames; ++i)
     {
-        std::cout << "Loading " << i << std::endl;
-        //printf("Loading %d...", i);
-        // create 3D array
-        channelDesc = cudaCreateChannelDesc<VolumeType>();
+        if (d_volumeTex[i])
+        {
+            checkCudaErrors(cudaDestroyTextureObject(d_volumeTex[i]));
+            d_volumeTex[i] = 0;
+        }
+        if (d_volumeArray[i])
+        {
+            checkCudaErrors(cudaFreeArray(d_volumeArray[i]));
+            d_volumeArray[i] = 0;
+        }
+    }
+
+    channelDesc = cudaCreateChannelDesc<VolumeType>();
+    for (unsigned int i = 0; i < nTimeFrames; ++i)
+    {
         checkCudaErrors(cudaMalloc3DArray(&d_volumeArray[i], &channelDesc, volumeSize));
-        //printf("Malloc success...");
-        std::cout << "Malloc success... " << std::endl;
     }
     for (unsigned int i = 0; i < nTimeFrames; ++i)
     {
-        // copy data to 3D array
         cudaMemcpy3DParms copyParams = {0};
         copyParams.srcPtr   = make_cudaPitchedPtr(h_volume[i], volumeSize.width*sizeof(VolumeType), volumeSize.width, volumeSize.height);
         copyParams.dstArray = d_volumeArray[i];
         copyParams.extent   = volumeSize;
         copyParams.kind     = cudaMemcpyHostToDevice;
-        //printf("Copying data...", i);
-        std::cout << "Copying data... " << std::endl;
         checkCudaErrors(cudaMemcpy3D(&copyParams));
-        std::cout << "Loaded " << i << std::endl;
-        //printf("Loaded %d.\n", i);
     }
-    // set texture parameters
-    tex.normalized = true;                      // access with normalized texture coordinates
-    tex.filterMode = cudaFilterModeLinear;      // linear interpolation
-    tex.addressMode[0] = cudaAddressModeClamp;  // clamp texture coordinates
-    tex.addressMode[1] = cudaAddressModeClamp;
-
-    // bind array to 3D texture - we'll need to do a texture bind cyclically
-    checkCudaErrors(cudaBindTextureToArray(tex, d_volumeArray[0], channelDesc));
+    createVolumeTextureObjects();
 }
 
 extern "C"
 void freeCudaBuffers()
 {
-    for (int i = 0; i < nTimeFrames; ++i)
+    for (unsigned int i = 0; i < nTimeFrames; ++i)
     {
-        checkCudaErrors(cudaFreeArray(d_volumeArray[i]));
+        if (d_volumeTex[i])
+        {
+            checkCudaErrors(cudaDestroyTextureObject(d_volumeTex[i]));
+            d_volumeTex[i] = 0;
+        }
+        if (d_volumeArray[i])
+        {
+            checkCudaErrors(cudaFreeArray(d_volumeArray[i]));
+            d_volumeArray[i] = 0;
+        }
     }
-    //checkCudaErrors(cudaFree(d_volumeArray));
-    checkCudaErrors(cudaFreeArray(d_transferFuncArray));
+    if (d_transferTex)
+    {
+        checkCudaErrors(cudaDestroyTextureObject(d_transferTex));
+        d_transferTex = 0;
+    }
+    if (d_transferFuncArray)
+    {
+        checkCudaErrors(cudaFreeArray(d_transferFuncArray));
+        d_transferFuncArray = 0;
+    }
 }
 
 
@@ -353,17 +374,10 @@ extern "C"
 void render_kernel(dim3 gridSize, dim3 blockSize, uint *d_output, uint imageW, uint imageH,
                    float density, float brightness, float transferOffset, float transferScale, float lowerThresh, int currFrame)
 {
-    // set texture parameters
-    tex.normalized = true;                      // access with normalized texture coordinates
-    tex.filterMode = cudaFilterModeLinear;      // linear interpolation
-    tex.addressMode[0] = cudaAddressModeClamp;  // clamp texture coordinates
-    tex.addressMode[1] = cudaAddressModeClamp;
-
-    // int nextFrame = currFrame % nTimeFrames;
-    checkCudaErrors(cudaBindTextureToArray(tex, d_volumeArray[currFrame], channelDesc));
-
+    unsigned int frameIdx = static_cast<unsigned int>(currFrame) % nTimeFrames;
     d_render<<<gridSize, blockSize>>>(d_output, imageW, imageH, density,
-                                      brightness, transferOffset, transferScale, lowerThresh);
+                                      brightness, transferOffset, transferScale, lowerThresh,
+                                      d_volumeTex[frameIdx], d_transferTex);
 }
 
 extern "C"
