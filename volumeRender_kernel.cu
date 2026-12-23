@@ -195,10 +195,10 @@ d_render(uint *d_output, uint imageW, uint imageH,
             float4 col = tex1D<float4>(transferTexObj, tfCoord);
             col.w *= density;
 
-            // camera-aligned depth cueing: warm near (depth=0) -> cool blue far (depth=1)
+            // camera-aligned depth cueing: warm rose near (depth=0) -> lavender mid -> cool blue far (depth=1)
             float depth = __saturatef((t - tnear) * invSpan);
-            col.x += 0.2f * (1.0f - depth);
-            col.z += 0.2f * (depth - 0.5f);
+            col.x += 0.22f * (1.0f - depth);
+            col.z += 0.06f + 0.22f * depth;
 
             // pre-multiply alpha and apply front-to-back "over" compositing
             col.x *= col.w;
