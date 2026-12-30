@@ -1,4 +1,5 @@
 #include "extdopenglwidget.h"
+#include <algorithm>
 
 //ExtdOpenGLwidget::ExtdOpenGLwidget(QWidget* parent, Qt::WindowFlags f)
 //    : QOpenGLWidget(parent, f)
@@ -231,7 +232,12 @@ void ExtdOpenGLwidget::initPixelBuffer()
 
         // delete old buffer
         glDeleteBuffers(1, &m_pbo);
-        glDeleteTextures(m_paintParams.nTimeFrames, m_texArray);
+        if (m_texArray)
+        {
+            glDeleteTextures(m_paintParams.nTimeFrames, m_texArray);
+            delete[] m_texArray;
+            m_texArray = NULL;
+        }
     }
 
     // create pixel buffer object for display
@@ -380,13 +386,13 @@ void ExtdOpenGLwidget::keyPressEvent(QKeyEvent *_event)
             break;
 
         case Qt::Key_M:
-            m_raytraceParams.lowerThresh += 0.01f;
-            emit updateGUIelement(REND_SLIDER_LO_THRESH, m_raytraceParams.lowerThresh*10);
+            m_raytraceParams.lowerThresh = std::min(1.0f, m_raytraceParams.lowerThresh + 0.01f);
+            emit updateGUIelement(REND_SLIDER_LO_THRESH, m_raytraceParams.lowerThresh * 10.0);
             break;
 
         case Qt::Key_N:
-            m_raytraceParams.lowerThresh -= 0.01f;
-            emit updateGUIelement(REND_SLIDER_LO_THRESH, m_raytraceParams.lowerThresh*10);
+            m_raytraceParams.lowerThresh = std::max(0.0f, m_raytraceParams.lowerThresh - 0.01f);
+            emit updateGUIelement(REND_SLIDER_LO_THRESH, m_raytraceParams.lowerThresh * 10.0);
             break;
 
         case Qt::Key_A:
@@ -451,9 +457,8 @@ void ExtdOpenGLwidget::mouseMoveEvent(QMouseEvent *_event)
         m_viewportParams.viewRotation.x += dy / 5.0f;
         m_viewportParams.viewRotation.y += dx / 5.0f;
 
-        // TODO: this is not working as intended
-        emit updateGUIelement(REND_SLIDER_X, m_viewportParams.viewTranslation.x);
-        emit updateGUIelement(REND_SLIDER_Y, m_viewportParams.viewTranslation.y);
+        emit updateGUIelement(REND_SLIDER_X, m_viewportParams.viewRotation.x);
+        emit updateGUIelement(REND_SLIDER_Y, m_viewportParams.viewRotation.y);
     }
 
     m_mouseParams.ox = _event->screenPos().x();
@@ -532,8 +537,16 @@ void ExtdOpenGLwidget::cleanup()
     {
         cudaGraphicsUnregisterResource(m_cuda_pbo_resource);
         glDeleteBuffers(1, &m_pbo);
-        glDeleteTextures(m_paintParams.nTimeFrames, m_texArray);
+        if (m_texArray)
+        {
+            glDeleteTextures(m_paintParams.nTimeFrames, m_texArray);
+            delete[] m_texArray;
+            m_texArray = NULL;
+        }
     }
+    for (void *a : h_volume)
+        free(a);
+    h_volume.clear();
 
     checkCudaErrors(cudaDeviceSynchronize());
 
@@ -578,10 +591,11 @@ void ExtdOpenGLwidget::loadVolume(QString _loc)
                  *m_volumeParams.volumeSize.height
                  *m_volumeParams.volumeSize.depth;
 
-    if(h_volume.size() > 0)
+    if (h_volume.size() > 0)
     {
-        for(void * a : h_volume)
+        for (void *a : h_volume)
             free(a);
+        h_volume.clear();
     }
 
 
@@ -651,7 +665,7 @@ void ExtdOpenGLwidget::sliderAction(int actID, double val)
     switch(actID)
     {
     case REND_SLIDER_X:
-        m_viewportParams.viewRotation.z = val;
+        m_viewportParams.viewRotation.x = val;
         break;
 
     case REND_SLIDER_Y:
@@ -659,7 +673,7 @@ void ExtdOpenGLwidget::sliderAction(int actID, double val)
         break;
 
     case REND_SLIDER_Z:
-        m_viewportParams.viewRotation.x = val;
+        m_viewportParams.viewRotation.z = val;
         break;
 
     case REND_SLIDER_DEN:
